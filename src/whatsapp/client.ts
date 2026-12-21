@@ -1,6 +1,8 @@
-import makeWASocket from "@whiskeysockets/baileys";
+import makeWASocket, {
+  AuthenticationState,
+  fetchLatestBaileysVersion,
+} from "@whiskeysockets/baileys";
 import { usePrismaAuthState } from "./auth";
-import { AuthenticationState } from "@whiskeysockets/baileys";
 
 export type WhatsappClient = {
   sock: ReturnType<typeof makeWASocket>;
@@ -12,8 +14,11 @@ export async function createWhatsappClient(
 ): Promise<WhatsappClient> {
   // eslint-disable-next-line react-hooks/rules-of-hooks
   const { state, saveCreds } = await usePrismaAuthState(sessionName);
+  const { version, isLatest } = await fetchLatestBaileysVersion();
+  console.log(`Using WA Web v${version.join(".")}, isLatest: ${isLatest}`);
 
   const sock = makeWASocket({
+    version,
     auth: state as AuthenticationState,
   });
 

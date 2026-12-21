@@ -21,14 +21,15 @@ async function startWhatsapp() {
     }
 
     if (connection === "close") {
-      const shouldReconnect =
-        (lastDisconnect?.error as Boom)?.output?.statusCode !==
-        DisconnectReason.loggedOut;
+      const statusCode = (lastDisconnect?.error as Boom)?.output?.statusCode;
+      const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
 
-      console.log("❌ Connection Closed");
+      console.log(`❌ Connection Closed (status: ${statusCode ?? "unknown"})`);
 
       if (shouldReconnect) {
-        startWhatsapp();
+        setTimeout(() => {
+          startWhatsapp().catch(console.error);
+        }, 3000);
       }
     }
   });
