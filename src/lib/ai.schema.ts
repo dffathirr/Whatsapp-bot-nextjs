@@ -2,6 +2,7 @@ import {
   TRANSACTION_TYPES,
   TRANSACTION_CATEGORIES,
   WALLET_TYPES,
+  RULE_PERIODS,
 } from "@/types/ai";
 import { z } from "zod";
 
@@ -78,12 +79,41 @@ const TransactionSchema = z
     }
   });
 
+const RuleSchema = z.object({
+  type: z
+    .enum(TRANSACTION_TYPES)
+    .default("EXPENSE")
+    .describe("Jenis transaksi yang dibatasi, default EXPENSE."),
+  wallet: z
+    .enum(WALLET_TYPES)
+    .nullish()
+    .describe("Isi null jika aturan berlaku global untuk semua dompet."),
+  limit: z
+    .number()
+    .positive()
+    .describe("Nominal batas maksimal angka murni. Contoh: 20000"),
+  period: z
+    .enum(RULE_PERIODS)
+    .describe("Periode batas: daily, weekly, atau monthly."),
+  description: z
+    .string()
+    .nullish()
+    .describe('Ringkasan aturan, misal: "Maksimal makan"'),
+});
+
 export const StandarizationOutputSchema = z
   .object({
     intent: z
-      .enum(["TRANSACTION", "QUERY_BALANCE", "CHITCHAT", "UNKNOWN"])
+      .enum([
+        "TRANSACTION",
+        "MANAGE_RULE",
+        "QUERY_BALANCE",
+        "CHITCHAT",
+        "UNKNOWN",
+      ])
       .describe(
         "TRANSACTION: mencatat pengeluaran/pemasukan/transfer. " +
+          "MANAGE_RULE: membuat/mengubah batas limit transaksi. " +
           "QUERY_BALANCE: menanyakan saldo. " +
           "CHITCHAT: sapaan/obrolan santai. " +
           "UNKNOWN: pesan tidak jelas.",
@@ -91,6 +121,10 @@ export const StandarizationOutputSchema = z
 
     transaction: TransactionSchema.nullable().describe(
       "Wajib diisi jika intent TRANSACTION, selain itu null.",
+    ),
+
+    rule: RuleSchema.nullish().describe(
+      "Wajib diisi jika intent MANAGE_RULE, selain itu null.",
     ),
 
     confidence: z
@@ -109,9 +143,14 @@ export const StandarizationOutputSchema = z
   .refine((d) => d.intent !== "TRANSACTION" || d.transaction !== null, {
     path: ["transaction"],
     message: "transaction wajib diisi jika intent TRANSACTION",
+  })
+  .refine((d) => d.intent !== "MANAGE_RULE" || d.rule != null, {
+    path: ["rule"],
+    message: "rule wajib diisi jika intent MANAGE_RULE",
   });
 
 export type StandarizationOutput = z.infer<typeof StandarizationOutputSchema>;
 export type StandarizationTransaction = NonNullable<
   StandarizationOutput["transaction"]
 >;
+export type StandarizationRule = NonNullable<StandarizationOutput["rule"]>;

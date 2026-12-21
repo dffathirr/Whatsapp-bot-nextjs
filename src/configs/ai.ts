@@ -32,6 +32,14 @@ ATURAN UMUM:
 - TRANSFER: isi sourceWallet dan destinationWallet.
 - Pesan chat biasa (bukan hasil OCR struk): receiptMeta null.
 
+ATURAN KHUSUS PENGATURAN LIMIT ([MANAGE_RULE]):
+- Set intent = "MANAGE_RULE", transaction = null, dan isi objek rule.
+- type default "EXPENSE" kecuali pengguna menyebut pemasukan/transfer/penyesuaian.
+- wallet: isi nama dompet jika disebut (misal "Bank BCA"), atau null jika berlaku global.
+- period: "daily" (harian/perhari), "weekly" (mingguan/perminggu), atau "monthly" (bulanan/perbulan).
+- limit: angka murni positif (20k -> 20000, 2jt -> 2000000).
+- description: ringkasan singkat tujuan aturan (misal "Maksimal makan").
+
 ATURAN KHUSUS TEKS HASIL OCR GAMBAR ([OCR_RECEIPT]):
 1. OCR HANYA UNTUK TRANSAKSI PENGELUARAN (EXPENSE):
    - Teks OCR wajib berupa struk/nota/invoice pengeluaran (belanja, makanan, minuman, tagihan, dll).

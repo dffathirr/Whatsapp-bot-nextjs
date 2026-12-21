@@ -3,6 +3,7 @@ import { WASocket } from "@whiskeysockets/baileys";
 import { parseCommand } from "./parser";
 import LoginCommand from "./commands/login.command";
 import WalletCommand from "./commands/wallet.command";
+import RulesCommand from "./commands/rules.command";
 import {
   ResponseMessage,
   sendCommandHelp,
@@ -12,6 +13,7 @@ import {
   sendInsufficientBalanceError,
   sendMissingWalletError,
   sendOcrLowConfidencePrompt,
+  sendRuleLimitWarning,
   sendTransaction,
 } from "./response";
 import { ParseAi } from "@/configs/ai";
@@ -21,8 +23,11 @@ import { getUser } from "@/controllers/auth.controller";
 import { CATEGORY_REF, getRefCode, TYPE_REF, WALLET_REF } from "@/types/ai";
 import {
   clearPendingOcr,
+  clearPendingRule,
   getPendingOcr,
+  getPendingRule,
   setPendingOcr,
+  setPendingRule,
 } from "./state";
 
 const NLP_COMMAND_HINTS: Record<string, string> = {
@@ -75,6 +80,11 @@ export default async function Route(sock: WASocket, msg: IncomingMessage) {
       case "wallet":
       case "saldo":
         await WalletCommand(sock, msg, parsed);
+        return;
+
+      case "rules":
+      case "rule":
+        await RulesCommand(sock, msg, parsed);
         return;
 
       // /add, /buy mendukung --help dan kalimat NLP setelahnya
@@ -139,18 +149,81 @@ export default async function Route(sock: WASocket, msg: IncomingMessage) {
     return;
   }
 
-  // 3. Cek apakah user sedang membalas konfirmasi OCR yang confidence-nya < 0.85
+  // Pending reply handling for OCR low-confidence and rule limit override confirmations.
   if (!hasImage) {
+    const cleanReply = text.toLowerCase();
+    const isConfirm = ["ya", "y", "yes", "ok", "oke", "lanjut", "benar", "betul"].includes(
+      cleanReply,
+    );
+    const isCancel = ["batal", "tidak", "no", "n", "cancel", "gajadi", "salah"].includes(
+      cleanReply,
+    );
+
+    const pendingRule = getPendingRule(msg.fromNumber);
+    if (pendingRule) {
+      if (isCancel) {
+        clearPendingRule(msg.fromNumber);
+        await ResponseMessage(
+          sock,
+          msg.jid,
+          "❌ Transaksi dibatalkan karena melampaui batas rules.",
+        );
+        return;
+      }
+
+      if (isConfirm) {
+        clearPendingRule(msg.fromNumber);
+        const result = await addTransactionBot(
+          pendingRule.sourceWallCode,
+          pendingRule.userId,
+          pendingRule.typeCode,
+          pendingRule.categoryCode,
+          pendingRule.amount,
+          pendingRule.date,
+          pendingRule.dbDescription,
+          pendingRule.destWallCode,
+          { bypassRuleCheck: true },
+        );
+
+        if (result.status === "MISSING_WALLET") {
+          await sendMissingWalletError(sock, msg.jid, result.missingWalletName);
+          return;
+        }
+
+        if (result.status === "INSUFFICIENT_BALANCE") {
+          await sendInsufficientBalanceError(
+            sock,
+            msg.jid,
+            result.walletName,
+            result.currentBalance,
+            result.requiredAmount,
+          );
+          return;
+        }
+
+        if (result.status === "SUCCESS") {
+          await sendTransaction(sock, msg.jid, {
+            type: pendingRule.type,
+            amount: pendingRule.amount,
+            category: pendingRule.categoryName,
+            walletName: result.walletName,
+            currentBalance: result.currentBalance,
+            destinationWalletName: result.destinationWalletName,
+            destinationBalance: result.destinationBalance,
+            description: pendingRule.description,
+            date: pendingRule.date,
+            merchantName: pendingRule.merchantName,
+            receiptItems: pendingRule.receiptItems,
+          });
+        }
+        return;
+      }
+
+      clearPendingRule(msg.fromNumber);
+    }
+
     const pendingOcr = getPendingOcr(msg.fromNumber);
     if (pendingOcr) {
-      const cleanReply = text.toLowerCase();
-      const isConfirm = ["ya", "y", "yes", "ok", "oke", "lanjut", "benar", "betul"].includes(
-        cleanReply,
-      );
-      const isCancel = ["batal", "tidak", "no", "n", "cancel", "gajadi", "salah"].includes(
-        cleanReply,
-      );
-
       if (isCancel) {
         clearPendingOcr(msg.fromNumber);
         await ResponseMessage(
@@ -189,6 +262,33 @@ export default async function Route(sock: WASocket, msg: IncomingMessage) {
           return;
         }
 
+        if (result.status === "RULE_LIMIT_EXCEEDED") {
+          setPendingRule(msg.fromNumber, {
+            userId: pendingOcr.userId,
+            type: "EXPENSE",
+            sourceWallCode: pendingOcr.sourceWallCode,
+            walletDisplayName: result.walletName,
+            typeCode: pendingOcr.typeCode,
+            categoryCode: pendingOcr.categoryCode,
+            categoryName: pendingOcr.categoryName,
+            amount: pendingOcr.amount,
+            date: pendingOcr.date,
+            description: pendingOcr.description,
+            dbDescription: pendingOcr.dbDescription,
+            merchantName: pendingOcr.merchantName,
+            receiptItems: pendingOcr.receiptItems,
+          });
+
+          await sendRuleLimitWarning(
+            sock,
+            msg.jid,
+            result.violations,
+            pendingOcr.amount,
+            result.walletName,
+          );
+          return;
+        }
+
         await sendTransaction(sock, msg.jid, {
           type: "EXPENSE",
           amount: pendingOcr.amount,
@@ -203,7 +303,6 @@ export default async function Route(sock: WASocket, msg: IncomingMessage) {
         return;
       }
 
-      // Jika user mengirim gambar baru atau kalimat transaksi baru, hapus pending lama dan lanjutkan proses di bawah
       clearPendingOcr(msg.fromNumber);
     }
   }
@@ -365,6 +464,34 @@ export default async function Route(sock: WASocket, msg: IncomingMessage) {
           result.walletName,
           result.currentBalance,
           result.requiredAmount,
+        );
+        return;
+      }
+
+      if (result.status === "RULE_LIMIT_EXCEEDED") {
+        setPendingRule(msg.fromNumber, {
+          userId: user.id,
+          type: finalType,
+          sourceWallCode,
+          destWallCode: destWallCode ?? undefined,
+          walletDisplayName: result.walletName,
+          typeCode,
+          categoryCode,
+          categoryName: resAi.transaction.category,
+          amount: resAi.transaction.amount,
+          date: resAi.transaction.date,
+          description: resAi.transaction.description,
+          dbDescription,
+          merchantName,
+          receiptItems,
+        });
+
+        await sendRuleLimitWarning(
+          sock,
+          msg.jid,
+          result.violations,
+          resAi.transaction.amount,
+          result.walletName,
         );
         return;
       }

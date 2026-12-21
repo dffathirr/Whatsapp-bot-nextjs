@@ -1,6 +1,7 @@
 import { prisma } from "@/lib/prisma";
 import { ApiError } from "@/helpers/api";
 import { checkWallet } from "./wallet.controller";
+import { checkTransactionRules } from "./rule.controller";
 import { getRefNameByCode, WALLET_REF } from "@/types/ai";
 import { BotTransactionResult } from "@/types/baileys";
 
@@ -69,6 +70,7 @@ export async function addTransactionBot(
   transactionDate: string,
   description?: string,
   transferWalletCode?: string,
+  options?: { bypassRuleCheck?: boolean },
 ): Promise<BotTransactionResult> {
   if (kdType === "TRX003" && !transferWalletCode) {
     throw new ApiError(
@@ -117,9 +119,27 @@ export async function addTransactionBot(
     };
   }
 
-  // 4. Parse tanggal transaksi dengan aman (fallback ke waktu sekarang jika tidak valid)
+  // Fallback to current time when AI returns an unparseable date string.
   const parsedDate = transactionDate ? new Date(transactionDate) : new Date();
   const validDate = isNaN(parsedDate.getTime()) ? new Date() : parsedDate;
+
+  if (!options?.bypassRuleCheck) {
+    const violations = await checkTransactionRules(
+      userId,
+      wallet.id,
+      kdType,
+      amount,
+      validDate,
+    );
+
+    if (violations.length > 0) {
+      return {
+        status: "RULE_LIMIT_EXCEEDED",
+        walletName: wallet.name,
+        violations,
+      };
+    }
+  }
 
   // 5. Mutasi Atomik di Database menggunakan prisma.$transaction
   return prisma.$transaction(async (tx) => {

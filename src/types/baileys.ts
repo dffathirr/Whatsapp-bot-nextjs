@@ -49,6 +49,16 @@ export interface BalanceSummaryPayload {
   lastUpdated?: Date | string;
 }
 
+export interface RuleViolationItem {
+  ruleId: number;
+  period: "daily" | "weekly" | "monthly";
+  limit: number;
+  currentSpent: number;
+  projectedTotal: number;
+  walletName: string | null;
+  description: string | null;
+}
+
 export type BotTransactionResult =
   | {
       status: "SUCCESS";
@@ -68,5 +78,10 @@ export type BotTransactionResult =
       walletName: string;
       currentBalance: number;
       requiredAmount: number;
+    }
+  | {
+      status: "RULE_LIMIT_EXCEEDED";
+      walletName: string;
+      violations: RuleViolationItem[];
     };
 
