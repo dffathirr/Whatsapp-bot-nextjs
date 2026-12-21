@@ -11,12 +11,19 @@ import {
   sendHelp,
   sendInsufficientBalanceError,
   sendMissingWalletError,
+  sendOcrLowConfidencePrompt,
   sendTransaction,
 } from "./response";
 import { ParseAi } from "@/configs/ai";
+import { extractTextFromImage } from "@/lib/ocr";
 import { addTransactionBot } from "@/controllers/transaction.controller";
 import { getUser } from "@/controllers/auth.controller";
 import { CATEGORY_REF, getRefCode, TYPE_REF, WALLET_REF } from "@/types/ai";
+import {
+  clearPendingOcr,
+  getPendingOcr,
+  setPendingOcr,
+} from "./state";
 
 const NLP_COMMAND_HINTS: Record<string, string> = {
   add: "[Pemasukan / Income]",
@@ -25,11 +32,16 @@ const NLP_COMMAND_HINTS: Record<string, string> = {
   // adjust: "[Penyesuaian Saldo Dompet]",
 };
 
-export default async function Route(sock: WASocket, msg: IncomingMessage) {
-  const text = msg.text?.trim();
-  if (!text || !msg.jid) return;
+const OCR_REJECT_CONFIDENCE = 0.45;
+const OCR_MIN_CONFIDENCE = 0.65;
 
-  // Jika pesan berada di grup dan bukan command, abaikan agar tidak spam
+export default async function Route(sock: WASocket, msg: IncomingMessage) {
+  const text = msg.text?.trim() ?? "";
+  const hasImage = Boolean(msg.image?.buffer);
+
+  if ((!text && !hasImage) || !msg.jid) return;
+
+  // Jika pesan berada di grup dan bukan command serta bukan gambar ber-command, abaikan agar tidak spam
   if (msg.type === "Group" && !text.startsWith("/")) return;
 
   let aiInputText = text;
@@ -72,8 +84,20 @@ export default async function Route(sock: WASocket, msg: IncomingMessage) {
         // case "tf":
         // case "adjust": {
         const cmd = parsed.command as "add" | "buy";
-        if (parsed.args.length === 0 || isHelpFlag) {
+        if ((parsed.args.length === 0 && !hasImage) || isHelpFlag) {
           await sendCommandHelp(sock, msg.jid, cmd);
+          return;
+        }
+
+        // OCR khusus untuk gambar pengeluaran (/buy), tolak jika user mengirim gambar dengan command /add
+        if (hasImage && cmd === "add") {
+          await ResponseMessage(sock, msg.jid, [
+            "❌ *Scan Gambar Hanya untuk Pengeluaran*",
+            "────────────────────",
+            "Fitur scan struk (OCR) hanya mendukung pencatatan *Pengeluaran* (struk belanja, makanan, nota kasir).",
+            "",
+            "Untuk mencatat pemasukan, silakan gunakan teks biasa (contoh: `/add gajian 5jt di bca`).",
+          ]);
           return;
         }
 
@@ -83,7 +107,9 @@ export default async function Route(sock: WASocket, msg: IncomingMessage) {
         // else if (cmd === "adjust") forcedTransactionType = "ADJUSTMENT";
 
         const argText = text.replace(/^\/\S+\s*/, "").trim();
-        aiInputText = `${NLP_COMMAND_HINTS[cmd]} ${argText}`;
+        aiInputText = argText
+          ? `${NLP_COMMAND_HINTS[cmd]} ${argText}`
+          : NLP_COMMAND_HINTS[cmd];
         break;
       }
 
@@ -97,7 +123,7 @@ export default async function Route(sock: WASocket, msg: IncomingMessage) {
     }
   }
 
-  // 2. Validasi Nomor Pengirim & Status Registrasi User sebelum memanggil AI NLP
+  // 2. Validasi Nomor Pengirim & Status Registrasi User sebelum memanggil OCR / AI NLP
   if (!msg.fromNumber) {
     await sendFailedMessage(sock, msg.jid);
     return;
@@ -113,15 +139,153 @@ export default async function Route(sock: WASocket, msg: IncomingMessage) {
     return;
   }
 
-  // 3. Ekstraksi Pesan Natural via AI NLP (Free Text untuk add/buy atau via /add, /buy, /tf, /adjust)
-  const resAi = await ParseAi(aiInputText);
-  console.log("resAi", resAi);
+  // 3. Cek apakah user sedang membalas konfirmasi OCR yang confidence-nya < 0.85
+  if (!hasImage) {
+    const pendingOcr = getPendingOcr(msg.fromNumber);
+    if (pendingOcr) {
+      const cleanReply = text.toLowerCase();
+      const isConfirm = ["ya", "y", "yes", "ok", "oke", "lanjut", "benar", "betul"].includes(
+        cleanReply,
+      );
+      const isCancel = ["batal", "tidak", "no", "n", "cancel", "gajadi", "salah"].includes(
+        cleanReply,
+      );
 
+      if (isCancel) {
+        clearPendingOcr(msg.fromNumber);
+        await ResponseMessage(
+          sock,
+          msg.jid,
+          "❌ Pencatatan struk dibatalkan. Silakan kirim ulang foto struk yang lebih jelas atau catat manual melalui chat.",
+        );
+        return;
+      }
+
+      if (isConfirm) {
+        clearPendingOcr(msg.fromNumber);
+        const result = await addTransactionBot(
+          pendingOcr.sourceWallCode,
+          pendingOcr.userId,
+          pendingOcr.typeCode,
+          pendingOcr.categoryCode,
+          pendingOcr.amount,
+          pendingOcr.date,
+          pendingOcr.dbDescription,
+        );
+
+        if (result.status === "MISSING_WALLET") {
+          await sendMissingWalletError(sock, msg.jid, result.missingWalletName);
+          return;
+        }
+
+        if (result.status === "INSUFFICIENT_BALANCE") {
+          await sendInsufficientBalanceError(
+            sock,
+            msg.jid,
+            result.walletName,
+            result.currentBalance,
+            result.requiredAmount,
+          );
+          return;
+        }
+
+        await sendTransaction(sock, msg.jid, {
+          type: "EXPENSE",
+          amount: pendingOcr.amount,
+          category: pendingOcr.categoryName,
+          walletName: result.walletName,
+          currentBalance: result.currentBalance,
+          description: pendingOcr.description,
+          date: pendingOcr.date,
+          merchantName: pendingOcr.merchantName,
+          receiptItems: pendingOcr.receiptItems,
+        });
+        return;
+      }
+
+      // Jika user mengirim gambar baru atau kalimat transaksi baru, hapus pending lama dan lanjutkan proses di bawah
+      clearPendingOcr(msg.fromNumber);
+    }
+  }
+
+  // 4. Jika pesan berisi gambar -> Ekstrak teks & confidence dengan Tesseract.js (OCR)
+  let ocrConfidenceScore: number | null = null;
+
+  if (hasImage && msg.image) {
+    const { text: ocrText, confidence: ocrConfidence } =
+      await extractTextFromImage(msg.image.buffer);
+    ocrConfidenceScore = ocrConfidence;
+
+    if (!ocrText || ocrText.length < 5 || ocrConfidence < OCR_REJECT_CONFIDENCE) {
+      await ResponseMessage(sock, msg.jid, [
+        "⚠️ *Teks Struk Tidak Terbaca (OCR)*",
+        "────────────────────",
+        ocrText && ocrConfidence < OCR_REJECT_CONFIDENCE
+          ? `Kualitas bacaan gambar terlalu rendah (Akurasi OCR: ${Math.round(ocrConfidence * 100)}%).`
+          : "Maaf, .bot BROBOT tidak dapat membaca teks pada gambar tersebut.",
+        "",
+        "Pastikan foto struk belanja/nota kasir:",
+        "• Posisi *tegak/lurus* (tidak miring)",
+        "• Pencahayaan terang & tulisan tidak pudar/buram",
+        "• Tidak terpotong atau tertutup jari",
+      ]);
+      return;
+    }
+
+    // Gabungkan hasil OCR dengan caption (jika ada) untuk dikirim ke ParseAi yang sama dengan teks NLP
+    aiInputText = [
+      `[OCR_RECEIPT | OCR_CONFIDENCE: ${ocrConfidence}]`,
+      "Berikut adalah teks hasil ekstraksi OCR dari foto yang dikirim pengguna:",
+      "--- AWAL TEKS OCR ---",
+      ocrText,
+      "--- AKHIR TEKS OCR ---",
+      text ? `Caption / Keterangan Tambahan Pengguna: "${text}"` : "",
+    ]
+      .filter(Boolean)
+      .join("\n");
+  }
+
+  // 5. Klasifikasi & Ekstraksi via AI (ParseAi menghasilkan JSON StandarizationOutputSchema yang seragam)
+  const resAi = await ParseAi(aiInputText);
+
+  // Khusus case foto (OCR): timpa resAi.confidence dengan nilai confidence murni dari Tesseract OCR (0.00 - 1.00)
+  if (hasImage && ocrConfidenceScore !== null) {
+    resAi.confidence = ocrConfidenceScore;
+  }
+
+  // 6. Guard Khusus Gambar OCR:
+  // Wajib bertipe EXPENSE (pengeluaran) dan wajib memiliki item/objek pengeluaran di receiptMeta.items
+  if (hasImage) {
+    const isExpenseImage =
+      resAi.intent === "TRANSACTION" &&
+      resAi.transaction !== null &&
+      resAi.transaction.type === "EXPENSE";
+
+    const hasReceiptItems = Boolean(
+      resAi.transaction?.receiptMeta?.items &&
+        resAi.transaction.receiptMeta.items.length > 0,
+    );
+
+    if (!isExpenseImage || !hasReceiptItems) {
+      await ResponseMessage(sock, msg.jid, [
+        "❌ *Gambar Ditolak (Bukan Struk Pengeluaran)*",
+        "────────────────────",
+        "Fitur scan gambar (OCR) hanya menerima *struk/nota pengeluaran* yang memiliki rincian item belanjaan (seperti struk makanan, minimarket, atau nota kasir).",
+        "",
+        "Pastikan nama barang/makanan dan harga tertera jelas pada struk.",
+      ]);
+      return;
+    }
+  }
+
+  // 7. Flow Transaksi
   switch (resAi.intent) {
     case "TRANSACTION": {
       if (!resAi.transaction) return;
 
-      const finalType = forcedTransactionType ?? resAi.transaction.type;
+      const finalType = hasImage
+        ? "EXPENSE"
+        : (forcedTransactionType ?? resAi.transaction.type);
       const typeCode = getRefCode(TYPE_REF, finalType) ?? TYPE_REF.EXPENSE.code;
       const categoryCode =
         getRefCode(CATEGORY_REF, resAi.transaction.category) ??
@@ -134,6 +298,50 @@ export default async function Route(sock: WASocket, msg: IncomingMessage) {
         resAi.transaction.destinationWallet,
       );
 
+      const merchantName =
+        resAi.transaction.receiptMeta?.merchantName ?? undefined;
+      const receiptItems =
+        resAi.transaction.receiptMeta?.items ?? undefined;
+
+      // Jika transaksi berasal dari struk dan ada nama merchant, tambahkan ke deskripsi DB bila belum tercantum
+      const dbDescription =
+        merchantName &&
+        !resAi.transaction.description
+          .toLowerCase()
+          .includes(merchantName.toLowerCase())
+          ? `[${merchantName}] ${resAi.transaction.description}`
+          : resAi.transaction.description;
+
+      // Jika gambar OCR memiliki confidence < 0.85, tahan transaksi dan minta konfirmasi ke user terlebih dahulu
+      if (hasImage && resAi.confidence < OCR_MIN_CONFIDENCE) {
+        const walletDisplayName = resAi.transaction.sourceWallet ?? "Tunai";
+        setPendingOcr(msg.fromNumber, {
+          userId: user.id,
+          sourceWallCode,
+          walletDisplayName,
+          typeCode,
+          categoryCode,
+          categoryName: resAi.transaction.category,
+          amount: resAi.transaction.amount,
+          date: resAi.transaction.date,
+          description: resAi.transaction.description,
+          dbDescription,
+          merchantName,
+          receiptItems: receiptItems ?? [],
+          confidence: resAi.confidence,
+        });
+
+        await sendOcrLowConfidencePrompt(sock, msg.jid, {
+          confidence: resAi.confidence,
+          merchantName,
+          walletName: walletDisplayName,
+          category: resAi.transaction.category,
+          totalAmount: resAi.transaction.amount,
+          items: receiptItems ?? [],
+        });
+        return;
+      }
+
       const result = await addTransactionBot(
         sourceWallCode,
         user.id,
@@ -141,7 +349,7 @@ export default async function Route(sock: WASocket, msg: IncomingMessage) {
         categoryCode,
         resAi.transaction.amount,
         resAi.transaction.date,
-        resAi.transaction.description,
+        dbDescription,
         destWallCode ?? undefined,
       );
 
@@ -171,6 +379,8 @@ export default async function Route(sock: WASocket, msg: IncomingMessage) {
         destinationBalance: result.destinationBalance,
         description: resAi.transaction.description,
         date: resAi.transaction.date,
+        merchantName,
+        receiptItems,
       });
       break;
     }

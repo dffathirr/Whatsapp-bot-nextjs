@@ -12,6 +12,7 @@ export {
   sendBalanceSummary,
   sendMissingWalletError,
   sendInsufficientBalanceError,
+  sendOcrLowConfidencePrompt,
 };
 
 async function ResponseMessage(
@@ -154,6 +155,7 @@ const sendTransaction = async (
     description,
     date,
     merchantName,
+    receiptItems,
   } = payload;
 
   const waktu = formatDate(date ?? "", { format: "Y-M-D H:i:s" });
@@ -202,6 +204,21 @@ const sendTransaction = async (
     lines.push(`• Dompet   : ${walletName}`);
     lines.push(`• Catatan  : ${description}`);
     lines.push(`• Waktu    : ${waktu}`);
+
+    if (receiptItems && receiptItems.length > 0) {
+      lines.push("────────────────────");
+      lines.push("🛒 *Rincian Item Struk:*");
+      for (const item of receiptItems) {
+        const qtyStr =
+          item.qty !== null && item.qty !== undefined ? `${item.qty}x ` : "";
+        const priceStr =
+          item.price !== null && item.price !== undefined
+            ? ` — ${formatRupiah(item.price)}`
+            : "";
+        lines.push(`• ${qtyStr}${item.name}${priceStr}`);
+      }
+    }
+
     lines.push("────────────────────");
 
     if (currentBalance !== undefined) {
@@ -284,4 +301,51 @@ const sendInsufficientBalanceError = async (
     "────────────────────",
     "Silakan tambah pemasukan (`/add`) atau sesuaikan saldo dompet melalui `/wallet --set` terlebih dahulu.",
   ]);
+};
+
+const sendOcrLowConfidencePrompt = async (
+  sock: WASocket,
+  jid: string,
+  payload: {
+    confidence: number;
+    merchantName?: string;
+    walletName: string;
+    category: string;
+    totalAmount: number;
+    items: { name: string; qty?: number | null; price?: number | null }[];
+  },
+) => {
+  const pct = Math.round(payload.confidence * 100);
+  const lines: string[] = [
+    `⚠️ *Konfirmasi Hasil Scan Struk*`,
+    "────────────────────",
+    "Kualitas bacaan gambar di bawah batas standar. Mohon periksa rincian berikut sebelum dicatat:",
+    "",
+  ];
+
+  if (payload.merchantName) {
+    lines.push(`• Toko     : *${payload.merchantName}*`);
+  }
+  lines.push(`• Kategori : ${payload.category}`);
+  lines.push(`• Dompet   : ${payload.walletName}`);
+  lines.push(`• Total    : *${formatRupiah(payload.totalAmount)}*`);
+  lines.push("");
+  lines.push("🛒 *Daftar Item Terbaca:*");
+
+  for (const item of payload.items) {
+    const qtyStr =
+      item.qty !== null && item.qty !== undefined ? `${item.qty}x ` : "1x ";
+    const priceStr =
+      item.price !== null && item.price !== undefined
+        ? formatRupiah(item.price)
+        : "-";
+    lines.push(`• ${qtyStr}${item.name} — ${priceStr}`);
+  }
+
+  lines.push("────────────────────");
+  lines.push(
+    "✅ Ketik *ya* jika data di atas sudah benar.\n❌ Ketik *batal* (atau kirim ulang foto yang lebih jelas) untuk membatalkan.",
+  );
+
+  return ResponseMessage(sock, jid, lines);
 };

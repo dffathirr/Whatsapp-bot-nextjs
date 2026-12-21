@@ -5,6 +5,16 @@ export interface IncomingMessage {
   fromName: string;
   type: string;
   text: string;
+  image?: {
+    buffer: Buffer;
+    mimeType: string;
+  };
+}
+
+export interface ReceiptItem {
+  name: string;
+  qty?: number | null;
+  price?: number | null;
 }
 
 export type ParsedCommand = {
@@ -24,6 +34,7 @@ export interface TransactionPayload {
   description: string;
   date?: Date | string;
   merchantName?: string;
+  receiptItems?: ReceiptItem[];
 }
 
 export interface WalletBalanceItem {
