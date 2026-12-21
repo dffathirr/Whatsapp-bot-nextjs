@@ -4,6 +4,7 @@ import QRCode from "qrcode-terminal";
 import { createWhatsappClient } from "./client";
 import mainEvent from "./event";
 import Route from "./route";
+import { terminateOcrWorker } from "@/lib/ocr";
 
 async function startWhatsapp() {
   const { sock, saveCreds } = await createWhatsappClient("default_session");
@@ -34,5 +35,13 @@ async function startWhatsapp() {
 
   mainEvent(sock, (msg) => Route(sock, msg));
 }
+
+const shutdown = async () => {
+  await terminateOcrWorker().catch(() => undefined);
+  process.exit(0);
+};
+
+process.once("SIGINT", shutdown);
+process.once("SIGTERM", shutdown);
 
 startWhatsapp().catch(console.error);

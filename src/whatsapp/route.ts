@@ -312,7 +312,7 @@ export default async function Route(sock: WASocket, msg: IncomingMessage) {
           ? `[${merchantName}] ${resAi.transaction.description}`
           : resAi.transaction.description;
 
-      // Jika gambar OCR memiliki confidence < 0.85, tahan transaksi dan minta konfirmasi ke user terlebih dahulu
+      // Jika gambar OCR memiliki confidence < OCR_MIN_CONFIDENCE (0.65), tahan transaksi dan minta konfirmasi ke user terlebih dahulu
       if (hasImage && resAi.confidence < OCR_MIN_CONFIDENCE) {
         const walletDisplayName = resAi.transaction.sourceWallet ?? "Tunai";
         setPendingOcr(msg.fromNumber, {
